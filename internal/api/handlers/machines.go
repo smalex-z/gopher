@@ -268,7 +268,14 @@ func buildRecoveryScript(clientToml string) string {
 	}
 	b.WriteString("GOPHER_CONFIG_EOF\n")
 	b.WriteString("if id -u gopher >/dev/null 2>&1; then $SUDO chown gopher:gopher \"$CFG\"; fi\n")
-	b.WriteString("$SUDO chmod 0644 \"$CFG\"\n")
+	// 0600 when rathole runs as the file's owner (or root). 0644 only while
+	// the unit still runs as the bootstrap user, until the agent moves it.
+	b.WriteString("MODE=0644\n")
+	b.WriteString("if systemctl cat rathole-client >/dev/null 2>&1; then\n")
+	b.WriteString("  RUN_USER=$(systemctl show -p User --value rathole-client)\n")
+	b.WriteString("  if [ -z \"$RUN_USER\" ] || [ \"$RUN_USER\" = root ] || [ \"$RUN_USER\" = \"$($SUDO stat -c %U \"$CFG\")\" ]; then MODE=0600; fi\n")
+	b.WriteString("fi\n")
+	b.WriteString("$SUDO chmod \"$MODE\" \"$CFG\"\n")
 	b.WriteString("$SUDO systemctl restart rathole-client 2>/dev/null || true\n")
 	b.WriteString("echo 'gopher recovery complete'\n")
 	return b.String()

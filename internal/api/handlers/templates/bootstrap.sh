@@ -280,6 +280,21 @@ else
 fi
 echo "  rathole binary: $RATHOLE_BIN"
 
+# rathole runs as the gopher system user, which owns client.toml (0600) so no
+# other local user can read the tunnel tokens. The agent runs as the same user.
+if ! id -u gopher >/dev/null 2>&1; then
+  $SUDO useradd --system --shell /usr/sbin/nologin --home-dir /nonexistent --no-create-home gopher || handle_sudo_failure
+  echo "  Created gopher system user"
+fi
+# A rathole found in a home directory isn't executable by gopher.
+case "$RATHOLE_BIN" in
+  /home/*|/root/*)
+    $SUDO install -m 0755 "$RATHOLE_BIN" /usr/local/bin/rathole || handle_sudo_failure
+    RATHOLE_BIN=/usr/local/bin/rathole
+    echo "  copied rathole to $RATHOLE_BIN"
+    ;;
+esac
+
 # ── Write rathole client config ───────────────────────────────────────────────
 echo "Writing rathole client config..."
 
@@ -297,8 +312,10 @@ if [ -f "$CLIENT_CFG" ]; then
 fi
 
 $SUDO mkdir -p "$RATHOLE_DIR" || handle_sudo_failure
+# Create the file 0600 first so the tokens are never world-readable, even
+# briefly; tee keeps the mode.
+$SUDO install -m 0600 -o gopher -g gopher /dev/null "$CLIENT_CFG" || handle_sudo_failure
 echo "$RATHOLE_CONFIG" | $SUDO tee "$CLIENT_CFG" >/dev/null || handle_sudo_failure
-$SUDO chown "$SSH_USER" "$CLIENT_CFG" || handle_sudo_failure
 
 # Save VPS public key so the uninstall script can remove it from authorized_keys
 # even without a live connection to the server. Skipped for agent-only machines
@@ -347,7 +364,7 @@ After=network.target
 
 [Service]
 Type=simple
-User=$SSH_USER
+User=gopher
 ExecStart=$RATHOLE_BIN $CLIENT_CFG
 Restart=always
 RestartSec=5
@@ -383,19 +400,14 @@ if [ -n "$AGENT_TOKEN" ] && [ "$AGENT_TOKEN" != "null" ] && [ -n "$AGENT_PORT" ]
       ;;
   esac
   if [ -n "$AGENT_ARCH_TAG" ]; then
-    # 1. Create gopher system user (idempotent).
-    if ! id -u gopher >/dev/null 2>&1; then
-      $SUDO useradd --system --shell /usr/sbin/nologin --home-dir /nonexistent --no-create-home gopher
-      echo "  Created gopher system user"
-    fi
-
-    # 2. Sudoers: gopher gets NOPASSWD: ALL. Strip any prior gopher-* line
-    # (e.g. older bootstraps that scoped narrower) before re-adding.
+    # 1. Sudoers: the gopher user (created with the rathole config above) gets
+    # passwordless sudo for everything. Strip any prior gopher-* line (e.g.
+    # older bootstraps that scoped narrower) before re-adding.
     SUDOERS_FILE="/etc/sudoers.d/gopher"
     $SUDO touch "$SUDOERS_FILE"
     $SUDO sh -c "grep -v '^gopher ' '$SUDOERS_FILE' 2>/dev/null > '$SUDOERS_FILE.tmp' || true; echo 'gopher ALL=(ALL) NOPASSWD: ALL' >> '$SUDOERS_FILE.tmp'; mv '$SUDOERS_FILE.tmp' '$SUDOERS_FILE'; chmod 0440 '$SUDOERS_FILE'"
 
-    # 3. Pre-write the agent config BEFORE attempting the binary download.
+    # 2. Pre-write the agent config BEFORE attempting the binary download.
     # Two benefits: (a) gopher-uninstall.sh can still authenticate against
     # /api/machines/self-delete if the binary install fails, so the dashboard
     # stays in sync after a manual cleanup; (b) the migration tool can finish
@@ -410,7 +422,7 @@ EOF
     $SUDO chmod 640 "$AGENT_CFG"
     $SUDO chown root:gopher "$AGENT_CFG"
 
-    # 4. Download agent binary. We prefer curl (its -fS pair shows transport
+    # 3. Download agent binary. We prefer curl (its -fS pair shows transport
     # errors loudly so a failed download stops being a silent skip) and fall
     # back to a cert-tolerant retry the way migrate.sh does — old distros
     # without recent CA bundles otherwise fail TLS even though the URL is
@@ -460,13 +472,7 @@ EOF
       $SUDO install -m 0755 -o root -g root "$AGENT_TMP" /usr/local/bin/gopher-agent
       rm -f "$AGENT_TMP"
 
-      # 5. Hand the client.toml to gopher so the agent can write config-push
-      # directly without sudo. rathole-client (running as $SSH_USER) keeps
-      # reading via mode 0644.
-      $SUDO chown gopher:gopher "$CLIENT_CFG"
-      $SUDO chmod 0644 "$CLIENT_CFG"
-
-      # 6. systemd unit + service start. User=gopher, not $SSH_USER.
+      # 4. systemd unit + service start. User=gopher, not $SSH_USER.
       $SUDO tee /etc/systemd/system/gopher-agent.service >/dev/null <<EOF || true
 [Unit]
 Description=Gopher Agent (control-plane back-channel)

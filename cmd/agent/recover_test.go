@@ -35,6 +35,7 @@ func TestRecoverConfigFromEdge_WritesFetchedConfig(t *testing.T) {
 		_, _ = w.Write([]byte(want))
 	})
 
+	withUnitFile(t, "")
 	dest := filepath.Join(t.TempDir(), "client.toml")
 	if err := recoverConfigFromEdge("tok123", dest); err != nil {
 		t.Fatalf("recoverConfigFromEdge: %v", err)
@@ -46,11 +47,10 @@ func TestRecoverConfigFromEdge_WritesFetchedConfig(t *testing.T) {
 	if string(got) != want {
 		t.Errorf("recovered config = %q, want %q", got, want)
 	}
-	// 0644 is load-bearing: rathole-client.service runs as the bootstrap user,
-	// not gopher, so a group-restricted restore leaves rathole crash-looping
-	// on EACCES right after a "successful" recovery (field-tested the hard way).
+	// No readable unit file here, so the agent can't tell who runs rathole and
+	// must not lock it out: 0644. See TestClientTomlMode for the 0600 cases.
 	if fi, err := os.Stat(dest); err == nil && fi.Mode().Perm() != 0o644 {
-		t.Errorf("recovered config mode = %o, want 644 (world-readable for the rathole unit user)", fi.Mode().Perm())
+		t.Errorf("recovered config mode = %o, want 644 when the rathole user is unknown", fi.Mode().Perm())
 	}
 }
 
