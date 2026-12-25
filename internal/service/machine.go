@@ -9,8 +9,6 @@ import (
 
 	"github.com/smalex-z/gopher/internal/api/dto"
 	"github.com/smalex-z/gopher/internal/db"
-	"github.com/smalex-z/gopher/internal/paths"
-	sshpkg "github.com/smalex-z/gopher/internal/ssh"
 )
 
 type MachineService struct {
@@ -264,102 +262,42 @@ func (s *MachineService) Status(id string) (map[string]interface{}, error) {
 		return nil, err
 	}
 
-	// Prefer the agent: if it's installed, its live status already covers
-	// rathole-client state without any SSH. Only reach for SSH when there's no
-	// agent AND a usable private key is stored.
-	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if st, aerr := NewAgentClient(machine).Status(ctx); aerr == nil {
-			return map[string]interface{}{
-				"id":             id,
-				"connected":      true,
-				"rathole_status": map[bool]string{true: "active", false: "inactive"}[st.Rathole.Active],
-			}, nil
-		}
+	if !machine.AgentInstalled || machine.AgentRemotePort == 0 {
+		return map[string]interface{}{"id": id, "connected": false, "error": "no agent installed"}, nil
 	}
-
-	// SSH fallback: only when a tunnel and a stored private key both exist. No
-	// key → don't attempt SSH at all; the agent is the only supported path.
-	if machine.TunnelPort == 0 || !machineHasSSHPrivateKey(machine) {
-		return map[string]interface{}{"id": id, "connected": false, "error": "no agent and no stored SSH private key"}, nil
-	}
-	sshKey, kerr := db.GetSSHKeyForMachine(machine)
-	if kerr != nil {
-		return map[string]interface{}{"id": id, "connected": false, "error": "no agent and no usable SSH private key"}, nil
-	}
-	client, err := sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, sshKey.PrivateKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := NewAgentClient(machine).Status(ctx)
 	if err != nil {
-		return map[string]interface{}{
-			"id":        id,
-			"connected": false,
-			"error":     err.Error(),
-		}, nil
+		return map[string]interface{}{"id": id, "connected": false, "error": err.Error()}, nil
 	}
-	defer client.Close()
-
-	output, err := client.Execute("systemctl is-active rathole-client 2>&1 || echo 'not installed'")
-	status := "unknown"
-	if err == nil {
-		status = output
-	}
-
 	return map[string]interface{}{
 		"id":             id,
 		"connected":      true,
-		"rathole_status": status,
+		"rathole_status": map[bool]string{true: "active", false: "inactive"}[st.Rathole.Active],
 	}, nil
 }
 
-// RefreshNetworkInfo discovers the machine's WAN + LAN IP and stores the public
-// IP. Prefers the agent (GetNetworkInfo, no SSH); falls back to SSH only when a
-// private key is stored and the agent path didn't produce an answer (e.g. agent
-// older than 0.2.2 → Unimplemented).
+// RefreshNetworkInfo asks the agent for the machine's WAN and LAN IP and stores
+// the public IP.
 func (s *MachineService) RefreshNetworkInfo(id string) (map[string]interface{}, error) {
 	machine, err := db.GetMachine(id)
 	if err != nil {
 		return nil, err
 	}
-
-	// Agent-first: no SSH, no private key needed. On old agents this returns
-	// Unimplemented and we fall through to the SSH path.
-	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		wan, lan, aerr := NewAgentClient(machine).NetworkInfo(ctx)
-		cancel()
-		if aerr == nil && (wan != "" || lan != "") {
-			return s.finalizeNetworkInfo(machine, wan, lan), nil
-		}
+	if !machine.AgentInstalled || machine.AgentRemotePort == 0 {
+		return map[string]interface{}{"id": id, "error": "network-info discovery unavailable: no agent installed"}, nil
 	}
-
-	// SSH fallback needs a tunnel and a stored private key. Public-only or no
-	// tunnel → don't attempt SSH; the agent is the only discovery path.
-	if machine.TunnelPort == 0 || !machineHasSSHPrivateKey(machine) {
-		return map[string]interface{}{"id": id, "error": "network-info discovery unavailable: no agent support and no stored SSH private key (public-only machine)"}, nil
-	}
-	key, kerr := db.GetSSHKeyForMachine(machine)
-	if kerr != nil {
-		return map[string]interface{}{"id": id, "error": fmt.Sprintf("ssh key lookup failed: %v", kerr)}, nil
-	}
-	client, err := sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, key.PrivateKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	wan, lan, err := NewAgentClient(machine).NetworkInfo(ctx)
+	cancel()
 	if err != nil {
 		return map[string]interface{}{"id": id, "error": err.Error()}, nil
 	}
-	defer client.Close()
-
-	// WAN (public) IP — try opendns first, fall back to ipify.
-	wanOut, _ := client.Execute(
-		`dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null | head -1 || curl -sf --max-time 5 https://api.ipify.org 2>/dev/null`,
-	)
-	publicIP := strings.TrimSpace(wanOut)
-
-	// LAN (private) IP from the machine's own NIC.
-	lanOut, _ := client.Execute(`hostname -I 2>/dev/null | awk '{print $1}'`)
-	return s.finalizeNetworkInfo(machine, publicIP, strings.TrimSpace(lanOut)), nil
+	return s.finalizeNetworkInfo(machine, wan, lan), nil
 }
 
-// finalizeNetworkInfo persists the discovered public IP and shapes the response,
-// shared by the agent and SSH discovery paths.
+// finalizeNetworkInfo persists the discovered public IP and shapes the response.
 func (s *MachineService) finalizeNetworkInfo(machine *db.Machine, publicIP, privateIP string) map[string]interface{} {
 	if privateIP == "" {
 		privateIP = machine.Host
@@ -394,67 +332,17 @@ func (s *MachineService) ReassignSSHKey(machineID, newKeyID string) error {
 		return fmt.Errorf("SSH is disabled for this machine (agent-only) — there is no authorized_keys entry to manage")
 	}
 
-	// Agent-first: set the single managed key — no SSH, no stored private key
-	// needed. Older agents (<0.2.2) error (Unimplemented) and we fall through.
-	installed := false
-	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		aerr := NewAgentClient(machine).SetManagedKey(ctx, machine.Username, newKey.PublicKey)
-		cancel()
-		if aerr == nil {
-			installed = true
-		}
+	if !machine.AgentInstalled || machine.AgentRemotePort == 0 {
+		return fmt.Errorf("no agent installed — re-bootstrap the machine to rotate keys")
 	}
-
-	if !installed {
-		// SSH fallback — needs the current key's private half.
-		currentKey, err := db.GetSSHKeyForMachine(machine)
-		if err != nil {
-			return fmt.Errorf("cannot determine current SSH key: %w", err)
-		}
-		if currentKey.PrivateKey == "" {
-			return fmt.Errorf("no agent support and current key is public-only — cannot install the new key; re-bootstrap the machine to rotate keys")
-		}
-		client, err := sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, currentKey.PrivateKey)
-		if err != nil {
-			return fmt.Errorf("failed to connect to machine: %w", err)
-		}
-		defer client.Close()
-		if _, err := client.Execute(setManagedKeyShell(newKey.PublicKey)); err != nil {
-			return fmt.Errorf("failed to install new key on machine: %w", err)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err = NewAgentClient(machine).SetManagedKey(ctx, machine.Username, newKey.PublicKey)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("failed to install new key on machine: %w", err)
 	}
 
 	machine.SSHKeyID = newKeyID
 	machine.UpdatedAt = time.Now()
 	return db.UpdateMachine(machine)
-}
-
-// shSingleQuote wraps s in single quotes for safe interpolation into a POSIX
-// shell command. Inside single quotes every character is literal, so shell
-// expansion — $(...), backticks, $VAR — cannot fire, which is what stops a
-// crafted authorized_keys comment from executing on the origin. Embedded single
-// quotes are handled by the standard close-escape-reopen idiom.
-// (The agent's SetManagedKey passes args positionally to exec and doesn't need
-// this; the SSH fallback sends one command string, so it must quote.)
-func shSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// setManagedKeyShell builds a shell snippet that makes pubKey the single
-// gopher-managed key in ~/.ssh/authorized_keys: it strips every prior managed
-// line (marker comment, tolerating trailing CR/whitespace) and writes this key
-// tagged with the marker, atomically. Same end state as the agent's
-// SetManagedKey, for the SSH fallback. The key is single-quoted (never %q, which
-// is Go quoting, not shell quoting — it leaves $() and backticks live).
-func setManagedKeyShell(pubKey string) string {
-	m := paths.ManagedKeyMarker
-	return fmt.Sprintf(
-		`ak=~/.ssh/authorized_keys; mkdir -p ~/.ssh; touch "$ak"; chmod 700 ~/.ssh; chmod 600 "$ak"; `+
-			`line=$(printf '%%s\n' %s | awk 'NF>=2 {print $1, $2, "%s"; exit}'); `+
-			`[ -n "$line" ] || exit 3; `+
-			`grep -v " %s[[:space:]]*$" "$ak" > "$ak.tmp" 2>/dev/null || true; `+
-			`printf '%%s\n' "$line" >> "$ak.tmp"; mv "$ak.tmp" "$ak"`,
-		shSingleQuote(pubKey), m, m,
-	)
 }

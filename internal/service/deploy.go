@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/smalex-z/gopher/internal/db"
-	"github.com/smalex-z/gopher/internal/paths"
-	sshpkg "github.com/smalex-z/gopher/internal/ssh"
 )
 
 // Sentinel messages broadcast by LogHub at the end of a streamed operation.
@@ -189,8 +187,7 @@ func (s *DeployService) logWriter() io.Writer {
 	return &hubWriter{hub: s.Hub}
 }
 
-// DeployClient re-syncs a machine's rathole client.toml (agent push first, SSH
-// fallback), streaming progress to the shared hub. Like Install/Fail2ban it
+// DeployClient re-syncs a machine's rathole client.toml over the agent, streaming progress to the shared hub. Like Install/Fail2ban it
 // takes the hub's op-lock so its log lines — and its terminating \x00DONE —
 // can't interleave with a concurrent install or firewall op on the same WS
 // bus. Returns ErrOpInProgress if another op is already streaming; otherwise
@@ -228,66 +225,30 @@ func (s *DeployService) doDeployClient(machine *db.Machine, w io.Writer) error {
 	ratholeHost := ratholeHostFromSettings(settings)
 	noisePub := settings.RatholeNoisePubKey
 
-	// Agent-first: on an agent machine, rathole is already installed — a
-	// "redeploy" is just a config re-sync. Read the current client.toml via the
-	// agent, merge the managed sections, push it back. No SSH, no private key.
-	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
-		fmt.Fprintln(w, "Syncing rathole client config via agent...")
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		ac := NewAgentClient(machine)
-		existing, gerr := ac.GetRatholeConfig(ctx)
-		if gerr == nil {
-			merged, merr := mergeClientManagedConfig(existing, machine, tunnels, ratholeHost, noisePub)
-			if merr != nil {
-				cancel()
-				return fmt.Errorf("failed to generate client config: %w", merr)
-			}
-			perr := ac.PutRatholeConfig(ctx, merged)
-			cancel()
-			if perr == nil {
-				fmt.Fprintln(w, "✓ Client config synced via agent (rathole reloads in place)")
-				_ = db.SetMachineConfigPushPending(machine.ID, false)
-				return nil
-			}
-			fmt.Fprintf(w, "WARN: agent config push failed (%v) — trying SSH\n", perr)
-		} else {
-			cancel()
-			fmt.Fprintf(w, "WARN: agent unreachable (%v) — trying SSH\n", gerr)
-		}
+	// rathole is already installed on an agent machine, so a "redeploy" is a
+	// config re-sync: read the current client.toml via the agent, merge the
+	// managed sections, push it back.
+	if !machine.AgentInstalled || machine.AgentRemotePort == 0 {
+		return fmt.Errorf("no agent installed — re-bootstrap the machine")
 	}
-
-	// SSH fallback — agent-down machines, needs a stored private key over the
-	// tunnel. No key → don't attempt SSH; the agent is the only transport.
-	var sshKey *db.SSHKey
-	if machine.TunnelPort > 0 {
-		sshKey, _ = db.GetSSHKeyForMachine(machine)
-	}
-	if sshKey == nil || sshKey.PrivateKey == "" {
-		// Same retry semantics as updateClientToml: the machine's config may be
-		// stale and nothing pushed — flag it so the health loop re-pushes via
-		// the agent once it reconnects.
-		_ = db.SetMachineConfigPushPending(machine.ID, true)
-		return fmt.Errorf("no agent and no stored SSH private key (public-only machine) — nothing to redeploy over; the agent keeps config in sync automatically once reachable")
-	}
-
-	fmt.Fprintln(w, "Connecting to machine via tunnel...")
-	client, err := sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, sshKey.PrivateKey)
+	fmt.Fprintln(w, "Syncing rathole client config via agent...")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ac := NewAgentClient(machine)
+	existing, err := ac.GetRatholeConfig(ctx)
 	if err != nil {
 		_ = db.SetMachineConfigPushPending(machine.ID, true)
-		return fmt.Errorf("failed to connect to machine: %w", err)
+		return fmt.Errorf("agent unreachable: %w", err)
 	}
-	defer client.Close()
-
-	existingConfig, _ := client.Execute("cat " + paths.RatholeClientConfig + " 2>/dev/null || cat " + paths.LegacyRatholeClientConfig + " 2>/dev/null || cat ~/.config/rathole/client.toml 2>/dev/null")
-	clientConfig, err := mergeClientManagedConfig(existingConfig, machine, tunnels, ratholeHost, noisePub)
+	merged, err := mergeClientManagedConfig(existing, machine, tunnels, ratholeHost, noisePub)
 	if err != nil {
 		return fmt.Errorf("failed to generate client config: %w", err)
 	}
-
-	if err := sshpkg.DeployClient(client, machine.ID, machine.Username, clientConfig, w); err != nil {
+	if err := ac.PutRatholeConfig(ctx, merged); err != nil {
 		_ = db.SetMachineConfigPushPending(machine.ID, true)
-		return err
+		return fmt.Errorf("agent config push failed: %w", err)
 	}
+	fmt.Fprintln(w, "✓ Client config synced via agent (rathole reloads in place)")
 	_ = db.SetMachineConfigPushPending(machine.ID, false)
 	return nil
 }

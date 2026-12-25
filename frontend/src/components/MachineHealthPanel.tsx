@@ -116,7 +116,7 @@ export default function MachineHealthPanel({ machine }: Props) {
             <button
               onClick={() => recover.mutate()}
               disabled={recover.isPending}
-              title="Try to repair this machine: agent push → SSH fallback → manual script. The button only appears when the machine is offline or has a deferred config push."
+              title="Try to repair this machine: agent push, then the manual script. The button only appears when the machine is offline or has a deferred config push."
               className="flex items-center gap-1 px-2 py-0.5 text-xs border border-amber-300 bg-amber-50 text-amber-800 rounded hover:bg-amber-100 disabled:opacity-50"
             >
               <LifeBuoy size={11} className={recover.isPending ? 'animate-spin' : ''} />

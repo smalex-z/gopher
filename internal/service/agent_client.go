@@ -221,8 +221,7 @@ func (c *AgentClient) RestartRathole(ctx context.Context) error {
 }
 
 // NetworkInfo asks the agent to discover the origin's WAN + LAN IPs locally,
-// replacing the SSH round-trip. Returns codes.Unimplemented from agents older
-// than 0.2.2 — callers should treat that as "fall back to SSH / degrade".
+// Returns codes.Unimplemented from agents older than 0.2.2.
 func (c *AgentClient) NetworkInfo(ctx context.Context) (wan, lan string, err error) {
 	conn, err := c.dial()
 	if err != nil {

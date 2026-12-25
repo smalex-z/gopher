@@ -93,7 +93,7 @@ type HealthService struct {
 
 // ConfigPusher decouples the health loop from the LocalSetupService. The
 // production implementation is *LocalSetupService — it pushes via the agent
-// back-channel and falls back to SSH. Tests that don't need the side effect
+// back-channel. Tests that don't need the side effect
 // can leave it nil.
 type ConfigPusher interface {
 	RetryPendingConfigPush(machine *db.Machine) error
