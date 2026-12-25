@@ -129,7 +129,7 @@ func TestGenerateMachineSSHClientConfig_AgentOnly_NoSSHService(t *testing.T) {
 	if strings.Contains(out, "machine-m1-ssh") {
 		t.Errorf("agent-only machine should not emit an SSH service:\n%s", out)
 	}
-	if strings.Contains(out, `local_addr = "0.0.0.0:22"`) {
+	if strings.Contains(out, `local_addr = "127.0.0.1:22"`) {
 		t.Errorf("agent-only machine should not forward local sshd:\n%s", out)
 	}
 	if !strings.Contains(out, "machine-m1-agent") {
@@ -287,7 +287,7 @@ func TestGenerateMachineSSHClientConfig(t *testing.T) {
 	if !strings.Contains(out, `token = "my-token"`) {
 		t.Error("missing token")
 	}
-	if !strings.Contains(out, `local_addr = "0.0.0.0:22"`) {
+	if !strings.Contains(out, `local_addr = "127.0.0.1:22"`) {
 		t.Error("missing local_addr for SSH")
 	}
 }

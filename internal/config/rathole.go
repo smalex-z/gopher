@@ -72,7 +72,7 @@ func GenerateMachineSSHClientConfig(vpsHost string, machine *db.Machine, noisePu
 		fmt.Fprintf(&b, "[client.services.machine-%s-ssh]\n", machine.ID)
 		fmt.Fprintf(&b, "type = \"tcp\"\n")
 		fmt.Fprintf(&b, "token = \"%s\"\n", machine.RatholeSSHToken)
-		fmt.Fprintf(&b, "local_addr = \"0.0.0.0:22\"\n")
+		fmt.Fprintf(&b, "local_addr = \"127.0.0.1:22\"\n")
 		fmt.Fprintf(&b, "# gopher-machine-end: %s\n", machine.ID)
 	}
 

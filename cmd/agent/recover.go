@@ -146,6 +146,9 @@ func recoverConfigFromEdge(token, destPath string) error {
 	if !strings.Contains(string(body), "[client]") {
 		return fmt.Errorf("response does not look like a client.toml (%d bytes)", len(body))
 	}
+	if err := checkEdgeConfig(body, destPath); err != nil {
+		return fmt.Errorf("recovered config rejected: %w", err)
+	}
 	return writeRecoveredConfig(destPath, body)
 }
 
