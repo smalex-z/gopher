@@ -11,7 +11,6 @@ import (
 	"github.com/smalex-z/gopher/internal/config"
 	"github.com/smalex-z/gopher/internal/db"
 	"github.com/smalex-z/gopher/internal/paths"
-	sshpkg "github.com/smalex-z/gopher/internal/ssh"
 )
 
 // AddMachineSSHTunnel adds a new [server.services.*-ssh] entry to
@@ -267,78 +266,30 @@ func (s *LocalSetupService) RemoveServiceTunnelClient(tunnel *db.Tunnel, machine
 }
 
 // updateClientToml is the read-transform-write loop for a machine's
-// /etc/rathole/client.toml. It prefers the gopher-agent back-channel and
-// falls back to SSH/SFTP for legacy machines that don't have the agent yet.
-//
-// The fallback is deliberate: until every machine is migrated, both transports
-// must work. Once the migration UI flips every machine, this fallback can be
-// dropped and the SSH path retired.
+// client.toml, over the agent. When the push fails, the machine is flagged
+// ConfigPushPending so HealthService.maybeRetryConfigPush replays it once the
+// agent reconnects; otherwise a transient outage during a tunnel change would
+// leave the origin's client.toml stale.
 func (s *LocalSetupService) updateClientToml(machine *db.Machine, transform func(existing string) (string, error)) error {
 	if machine == nil {
 		return fmt.Errorf("nil machine")
 	}
-
 	var pushErr error
 	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
 		if pushErr = s.updateClientTomlViaAgent(machine, transform); pushErr == nil {
 			clearConfigPushPending(machine)
 			return nil
 		}
-		// Agent failed (network, timeout, permission). Fall back to SSH so
-		// the operation still completes; log so we can spot persistent
-		// agent issues that should be debugged.
-		log.Printf("agent client.toml push failed for machine %s (%s): %v — falling back to SSH", machine.ID, machine.Name, pushErr)
+	} else {
+		pushErr = fmt.Errorf("no agent installed on %s — config push deferred", machine.Name)
 	}
-
-	// SSH fallback only when a usable private key is stored. When the operator
-	// has deleted the private key (public-only), there's no SSH transport — the
-	// agent is the sole path. Flag ConfigPushPending here (not the caller — no
-	// caller does) so HealthService.maybeRetryConfigPush re-pushes via the agent
-	// once it reconnects; otherwise a transient agent outage during a tunnel
-	// change would leave the origin's client.toml stale forever.
-	if !machineHasSSHPrivateKey(machine) {
-		if err := db.SetMachineConfigPushPending(machine.ID, true); err != nil {
-			log.Printf("mark config_push_pending for %s (%s): %v", machine.ID, machine.Name, err)
-		}
-		if pushErr == nil {
-			pushErr = fmt.Errorf("no agent and no stored SSH private key for %s — config push deferred", machine.Name)
-		}
-		return pushErr
-	}
-
-	if pushErr = s.updateClientTomlViaSSH(machine, transform); pushErr == nil {
-		clearConfigPushPending(machine)
-		return nil
-	}
-	// Both transports failed (agent unreachable or absent, SSH failed too) —
-	// flag the machine so HealthService.maybeRetryConfigPush replays this push
-	// once the machine reports reachable again. Without this, a transient
-	// outage during a tunnel change left client.toml stale forever: the flag
-	// was only ever set in the no-private-key branch above, so machines WITH a
-	// stored key had no retry path at all.
 	if err := db.SetMachineConfigPushPending(machine.ID, true); err != nil {
 		log.Printf("mark config_push_pending for %s (%s): %v", machine.ID, machine.Name, err)
 	}
 	return pushErr
 }
 
-// machineHasSSHPrivateKey reports whether the server holds a usable SSH private
-// key for this machine — i.e. it can still act as an SSH client into the origin.
-// False when no key is assigned or the operator deleted the private half
-// (public-only). Server→origin control runs over the agent; SSH is an optional
-// fallback, so callers gate on this rather than attempting a doomed SSH dial.
-func machineHasSSHPrivateKey(machine *db.Machine) bool {
-	if machine == nil {
-		return false
-	}
-	key, err := db.GetSSHKeyForMachine(machine)
-	return err == nil && key != nil && key.PrivateKey != ""
-}
-
-// clearConfigPushPending is the success-hook for any client.toml push path.
-// Centralised here (not in each push variant) so the agent and SSH transports
-// share the same flag-clear semantics: a config push that lands successfully
-// means the machine is current, regardless of how it got there.
+// clearConfigPushPending clears the retry flag after a successful push.
 func clearConfigPushPending(machine *db.Machine) {
 	if machine == nil || !machine.ConfigPushPending {
 		return // fast-path: nothing to clear
@@ -370,77 +321,6 @@ func (s *LocalSetupService) updateClientTomlViaAgent(machine *db.Machine, transf
 	if err := client.PutRatholeConfig(ctx, updated); err != nil {
 		return fmt.Errorf("agent put config: %w", err)
 	}
-	return nil
-}
-
-func (s *LocalSetupService) updateClientTomlViaSSH(machine *db.Machine, transform func(existing string) (string, error)) error {
-	sshKey, sshKeyErr := db.GetSSHKeyForMachine(machine)
-	if sshKeyErr != nil {
-		return fmt.Errorf("no server SSH key available; machine may need to be re-bootstrapped")
-	}
-	// Don't even attempt SSH without a stored private key — dialing with an empty
-	// key can only fail, and the retry loop below would burn 30s doing it. The
-	// agent is the transport for public-only machines.
-	if sshKey.PrivateKey == "" {
-		return fmt.Errorf("no stored SSH private key (public-only) — config push runs via the agent")
-	}
-	var sshClient *sshpkg.SSHClient
-	var sshDialErr error
-	for attempt := 0; attempt < 6; attempt++ {
-		if attempt > 0 {
-			time.Sleep(5 * time.Second)
-		}
-		sshClient, sshDialErr = sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, sshKey.PrivateKey)
-		if sshDialErr == nil {
-			break
-		}
-	}
-	if sshDialErr != nil {
-		return fmt.Errorf("failed to SSH into machine via tunnel (port %d) after retries: %w", machine.TunnelPort, sshDialErr)
-	}
-	defer sshClient.Close()
-
-	existing, err := sshClient.Execute("cat " + paths.RatholeClientConfig + " 2>/dev/null || cat " + paths.LegacyRatholeClientConfig + " 2>/dev/null || cat ~/.config/rathole/client.toml 2>/dev/null")
-	if err != nil {
-		existing = ""
-	}
-	updated, err := transform(existing)
-	if err != nil {
-		return err
-	}
-
-	// Resolve absolute config path (SFTP cannot expand $HOME). Prefer the
-	// consolidated /etc/gopher path (agent-migrated machines), fall back to the
-	// legacy /etc/rathole path (machines without the migrated agent), then the
-	// user-level config for rootless/no-systemd boxes.
-	configPath := paths.RatholeClientConfig
-	if _, err2 := sshClient.Execute("test -f " + paths.RatholeClientConfig); err2 != nil {
-		if _, err3 := sshClient.Execute("test -f " + paths.LegacyRatholeClientConfig); err3 == nil {
-			configPath = paths.LegacyRatholeClientConfig
-		} else {
-			homeDir, _ := sshClient.Execute("echo $HOME")
-			homeDir = strings.TrimSpace(homeDir)
-			if homeDir == "" {
-				homeDir = "/home/" + machine.Username
-			}
-			configPath = homeDir + "/.config/rathole/client.toml"
-			_, _ = sshClient.Execute("mkdir -p " + homeDir + "/.config/rathole")
-		}
-	}
-
-	// In-place write: rathole's notify watcher subscribes to the inode of
-	// client.toml, so a rename-based install (UploadFileSudo) silently
-	// breaks the subscription and forces a full systemctl restart on
-	// every push — which drops every connected tunnel. UploadFileSudoInPlace
-	// uses `sudo tee` to truncate-and-rewrite, preserving the inode so
-	// rathole hot-reloads the new config without flapping listeners.
-	if err := sshClient.UploadFileSudoInPlace([]byte(updated), configPath, machine.Username); err != nil {
-		return fmt.Errorf("failed to write client.toml on machine: %w", err)
-	}
-
-	// systemctl start is a no-op on a healthy unit and covers the "stopped"
-	// case without flapping existing tunnels.
-	_, _ = sshClient.Execute(`{ [ "$(id -u)" -eq 0 ] && systemctl start rathole-client || sudo -n systemctl start rathole-client; } 2>/dev/null; systemctl --user start rathole-client 2>/dev/null; true`)
 	return nil
 }
 
@@ -505,85 +385,20 @@ func (s *LocalSetupService) RemoveServiceTunnel(tunnel *db.Tunnel, machine *db.M
 // gopher-agent + rathole-client, removes their binaries, configs, sudoers
 // rule, and the VPS public key from authorized_keys.
 //
-// Two transports:
-//   - agent path: POST /uninstall to the agent over the rathole back-channel.
-//     The agent spawns a detached worker (own session via setsid) that
-//     outlives both the agent process and the rathole tunnel, then runs the
-//     canonical /usr/local/bin/gopher-uninstall script. No SSH involved.
-//   - SSH fallback: for legacy machines without the agent, exec the same
-//     /usr/local/bin/gopher-uninstall script over SSH using nohup + setsid
-//     so it survives the SSH session drop.
+// It sends POST /uninstall to the agent over the rathole back-channel. The
+// agent spawns a detached worker (own session via setsid) that outlives both
+// the agent process and the tunnel, then runs /usr/local/bin/gopher-uninstall.
 //
 // Errors are best-effort — callers should proceed with DB cleanup even on
 // failure (the worst case is a stale client; the operator can re-run
 // gopher-uninstall manually on the box).
 func (s *LocalSetupService) RemoveMachineClient(machine *db.Machine) error {
-	if machine.TunnelPort == 0 {
-		return fmt.Errorf("machine has no tunnel port")
+	if !machine.AgentInstalled || machine.AgentRemotePort == 0 {
+		return fmt.Errorf("no agent installed — run gopher-uninstall on the machine")
 	}
-
-	if machine.AgentInstalled && machine.AgentRemotePort > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := NewAgentClient(machine).Uninstall(ctx); err == nil {
-			return nil
-		} else {
-			// Agent unreachable — likely already partially torn down. Fall
-			// through to SSH so we still try to leave the box clean.
-			log.Printf("agent uninstall for %s (%s) failed, falling back to SSH: %v", machine.ID, machine.Name, err)
-		}
-	}
-
-	return s.removeMachineClientViaSSH(machine)
-}
-
-// removeMachineClientViaSSH is the legacy delete path. Used for machines that
-// haven't been migrated to the agent yet. Identical end-state to the agent
-// path — invokes the same on-disk gopher-uninstall script in a detached
-// worker via setsid.
-//
-// We precheck that gopher-uninstall both exists and is allowed under
-// NOPASSWD sudoers BEFORE firing the detached worker. The detached worker
-// runs `sudo -n` (non-interactive); without that sudoers line it silently
-// exits 1, and because the worker is backgrounded we never observe the
-// failure — the box is left dirty and the operator has no signal as to why.
-// The precheck collapses both failure modes into a clear error.
-func (s *LocalSetupService) removeMachineClientViaSSH(machine *db.Machine) error {
-	sshKey, err := db.GetSSHKeyForMachine(machine)
-	if err != nil {
-		return fmt.Errorf("no server SSH key available")
-	}
-	if sshKey.PrivateKey == "" {
-		return fmt.Errorf("no stored SSH private key (public-only) — client teardown runs via the agent")
-	}
-
-	sshClient, err := sshpkg.NewClient(TunnelDialHost(machine), machine.TunnelPort, machine.Username, sshKey.PrivateKey)
-	if err != nil {
-		return fmt.Errorf("failed to SSH into machine via tunnel (port %d): %w", machine.TunnelPort, err)
-	}
-	defer sshClient.Close()
-
-	// Precheck 1: script is on disk + executable. `sh -c` to keep it portable
-	// across the various login shells the bootstrap script may have run as.
-	if out, perr := sshClient.Execute("test -x /usr/local/bin/gopher-uninstall && echo OK"); perr != nil || strings.TrimSpace(out) != "OK" {
-		return fmt.Errorf("gopher-uninstall not found on machine (was bootstrap completed? expected at /usr/local/bin/gopher-uninstall): %v", perr)
-	}
-	// Precheck 2: passwordless sudo for the script. `sudo -nl <cmd>` exits 0
-	// only when the user has a NOPASSWD entry for that exact path; otherwise
-	// it prints "a password is required" or "may not run" to stderr and exits
-	// non-zero. Capture that for the oper ator-visible error message.
-	if out, perr := sshClient.Execute("sudo -nl /usr/local/bin/gopher-uninstall 2>&1"); perr != nil {
-		return fmt.Errorf("client lacks NOPASSWD sudo for gopher-uninstall (re-run bootstrap to refresh /etc/sudoers.d/gopher; %s): %w", strings.TrimSpace(out), perr)
-	}
-
-	// Fire detached uninstall. setsid + nohup keeps the script alive when
-	// gopher-uninstall stops rathole-client (which kills our SSH session).
-	// Output goes to /tmp/.gopher-uninstall.log on the client for post-mortem.
-	_, err = sshClient.Execute(`setsid nohup sh -c 'sleep 3; sudo -n /usr/local/bin/gopher-uninstall' >/tmp/.gopher-uninstall.log 2>&1 </dev/null &`)
-	if err != nil {
-		return fmt.Errorf("failed to spawn remote uninstall worker: %w", err)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return NewAgentClient(machine).Uninstall(ctx)
 }
 
 // removeSSHPublicKey removes a public key line from an authorized_keys document.

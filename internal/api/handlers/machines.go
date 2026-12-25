@@ -186,14 +186,13 @@ func (h *MachineHandler) NetworkInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/machines/{id}/recover — try to repair a stuck machine from the
-// server side without operator intervention. Walks the same fallback chain
-// the noise migration uses: agent HTTP push first (cheapest, no SSH), then
-// SSH-via-tunnel. Returns 200 on success — rathole-client on the box will
-// notice the new config via inotify and reconnect within seconds.
+// server side by pushing the canonical config through the agent. Returns 200
+// on success — rathole-client on the box will notice the new config via
+// inotify and reconnect within seconds.
 //
-// 500 with the underlying error means both paths failed: typically the
-// rathole tunnel is fully down, so neither the agent nor SSH-via-tunnel can
-// reach the box. That's when the operator falls back to the manual script
+// 502 with the underlying error means the push failed: typically the rathole
+// tunnel is fully down, so the agent can't be reached. That's when the
+// operator falls back to the manual script
 // (GET /rathole-config?format=script), which is rendered in the UI modal.
 func (h *MachineHandler) Recover(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")

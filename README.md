@@ -283,7 +283,7 @@ gopher/
 │   ├── db/                         # SQLite (GORM) models + migrations
 │   ├── embedbin/ + supervisor/     # Embedded caddy/rathole extraction + child-process supervision
 │   ├── service/                    # Business logic (install, tunnels, firewall, …)
-│   └── ssh/                        # SSH access to machines (jumpbox keys, fallback pushes)
+│   └── ssh/                        # SSH key generation and validation
 └── scripts/
     ├── build.sh                    # Build frontend + agents, then Go binary
     └── dev.sh                      # Dev mode with hot reload

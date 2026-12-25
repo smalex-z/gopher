@@ -156,9 +156,9 @@ The step-up challenge exists so a stolen session cookie alone can't exfiltrate o
 | DELETE | `/api/machines/{id}` | `204` when fully clean; `200` with a DeleteResult body only when server-side delete succeeded but client-side cleanup failed. |
 | POST | `/api/machines/{id}/deploy` | Async deploy (logs to WS). `409` if an op is running. |
 | GET | `/api/machines/{id}/status` | Machine status snapshot. |
-| GET | `/api/machines/{id}/network-info` | Refreshes WAN/LAN IPs (agent RPC first, SSH fallback). |
+| GET | `/api/machines/{id}/network-info` | Refreshes WAN/LAN IPs via the agent. |
 | GET | `/api/machines/{id}/rathole-config` | Canonical `client.toml` as a `text/plain` download. `?format=script` wraps it in a one-shot recovery shell script (pipe through bash on the origin). |
-| POST | `/api/machines/{id}/recover` | Server-side repair: agent push first, SSH-via-tunnel fallback. `502` when both fail (tunnel fully down → use the manual script above). |
+| POST | `/api/machines/{id}/recover` | Server-side repair: pushes the canonical config through the agent. `502` when it fails (tunnel fully down → use the manual script above). |
 | PUT | `/api/machines/{id}/ssh-key` | Body `{"ssh_key_id"}`. Pushes the new key to the machine and updates the record. |
 | GET | `/api/machines/agent/pending` | Machines without the agent installed (dashboard banner). |
 | POST | `/api/machines/{id}/install-agent` | Returns the operator-paste curl-bash install command (the server can't install remotely — no root over SSH). |
