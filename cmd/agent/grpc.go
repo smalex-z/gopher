@@ -175,6 +175,9 @@ func (s *agentServer) PutRatholeConfig(_ context.Context, in *agentpb.RatholeCon
 	if len(body) > maxRatholeConfigBytes {
 		return nil, status.Errorf(codes.InvalidArgument, "config exceeds %d bytes", maxRatholeConfigBytes)
 	}
+	if err := checkEdgeConfig(body, clientTomlPath); err != nil {
+		return nil, status.Errorf(codes.PermissionDenied, "rejected: %v", err)
+	}
 	if err := writeFilePreservingMode(clientTomlPath, body); err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}

@@ -639,7 +639,7 @@ func buildClientMachineSection(machine *db.Machine) string {
 [client.services.machine-%s-ssh]
 type = "tcp"
 token = "%s"
-local_addr = "0.0.0.0:22"
+local_addr = "127.0.0.1:22"
 # gopher-machine-end: %s
 `, machine.ID, machine.ID, machine.RatholeSSHToken, machine.ID)
 }
