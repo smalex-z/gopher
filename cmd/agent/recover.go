@@ -153,11 +153,9 @@ func recoverConfigFromEdge(token, destPath string) error {
 // covers the normal case (agent owns the file/directory from bootstrap); the
 // sudo fallback covers a deleted or root-owned parent directory.
 //
-// Mode MUST be 0644, matching bootstrap.sh: rathole-client.service runs as
-// the bootstrap user (User=<username>), not as gopher, so a group-restricted
-// 0640 gopher:gopher file leaves rathole crash-looping on "Permission denied"
-// right after a successful restore — which is exactly what happened on the
-// first field test of this feature.
+// A new file gets clientTomlMode(): 0600 once rathole runs as gopher, 0644
+// on a box whose unit still runs as the bootstrap user (0.2.7 shipped 0640
+// there and rathole crash-looped on EACCES). An existing file keeps its mode.
 func writeRecoveredConfig(path string, body []byte) error {
 	if fileExists(path) {
 		// Best-effort backup before replacing a file that still exists — the
@@ -175,19 +173,24 @@ func writeRecoveredConfig(path string, body []byte) error {
 		}
 		return writeFilePreservingMode(path, body)
 	}
-	if err := os.WriteFile(path, body, 0o644); err == nil { // #nosec G306 — must be world-readable, see above
+	mode := clientTomlMode()
+	if err := os.WriteFile(path, body, mode); err == nil { // #nosec G306 — 0644 only while rathole runs as another user
 		return nil
 	}
 	if err := sudo("mkdir", "-p", filepath.Dir(path)); err != nil {
 		return fmt.Errorf("recreate %s: %w", filepath.Dir(path), err)
 	}
-	return sudoInstallFile(path, body, "644")
+	return sudoInstallFile(path, body, fmt.Sprintf("%o", mode))
 }
 
 // sudoInstallFile lands body at dest via a private temp file + sudo install —
 // the write path for files the gopher user can't create directly. Content
 // never touches a shell argv.
 func sudoInstallFile(dest string, body []byte, mode string) error {
+	return sudoInstallFileAs(dest, body, mode, "gopher", "gopher")
+}
+
+func sudoInstallFileAs(dest string, body []byte, mode, owner, group string) error {
 	tmp, err := os.CreateTemp("", "gopher-recover-*")
 	if err != nil {
 		return err
@@ -203,7 +206,7 @@ func sudoInstallFile(dest string, body []byte, mode string) error {
 	if err != nil {
 		return err
 	}
-	if err := sudo("install", "-m", mode, "-o", "gopher", "-g", "gopher", tmpPath, dest); err != nil {
+	if err := sudo("install", "-m", mode, "-o", owner, "-g", group, tmpPath, dest); err != nil {
 		return fmt.Errorf("install %s: %w", dest, err)
 	}
 	return nil

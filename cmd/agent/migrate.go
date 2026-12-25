@@ -209,10 +209,12 @@ func repairRatholeConfig(path string) bool {
 // transport block, snapshot-stale tokens).
 func ratholeRecoveryLoop(cfg config) {
 	st := &watchdogState{}
+	convergeRatholeUser(cfg, activeClientTomlPath())
 	recoverRatholeOnce(cfg, st)
 	t := time.NewTicker(60 * time.Second)
 	defer t.Stop()
 	for range t.C {
+		convergeRatholeUser(cfg, activeClientTomlPath())
 		recoverRatholeOnce(cfg, st)
 	}
 }

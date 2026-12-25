@@ -108,6 +108,11 @@ const (
 	// the binary and its .sha256 sidecar came over the same
 	// TLS-verification-skipped download channel. Sidecar remains the fallback
 	// for edges that don't send hashes yet. protocolVersion unchanged.
+	// 0.2.11: client.toml is 0600 gopher:gopher, no longer world-readable. The
+	// watchdog switches rathole-client from the bootstrap user to gopher
+	// (copying rathole out of a home dir if gopher can't execute it there),
+	// restarts it once, and reverts if it doesn't stay up. protocolVersion
+	// unchanged.
 	agentVersion = build.AgentVersion
 
 	// protocolVersion is the wire-compatibility contract between server and
